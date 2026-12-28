@@ -49,11 +49,6 @@ function padded!(X::Vararg{AbstractVector,N}) where {N}
 end
 padded(X::Vararg{AbstractVector,N}) where {N} = padded!(copy.(X)...)
 
-function _findfirst(f::Function,itr::A) where {A}
-    i = findfirst(f,itr)
-    return isnothing(i) ? nextind(itr,lastindex(itr)) : i
-end
-
 function getamp(steps,::Type{T}=Float64) where {T}
     isempty(steps) && return T[]
     isone(length(steps)) && return first(steps)["amplitude"]
@@ -63,10 +58,12 @@ end
 function log_instructions(instructions::Dict)
     return (Symbol(k) => instructions[k]["steps"] for k in keys(instructions) if haskey(instructions[k],"steps"))
 end
+# the events of the window from start to stop. Events which ended before start have
+# been removed from steps, so these are all events up to the last one starting before
+# stop, also if none has started at start yet.
 function block_steps(steps,start::Int,stop::Int)
     upper = searchsortedlast(steps,Dict{String,Any}("time"=>stop-1);by=_getindex("time"))
-    lower = _findfirst(≤(start)∘_getindex("time"),view(steps,Base.OneTo(upper)))
-    return view(steps,lower:upper)
+    return view(steps,Base.OneTo(upper))
 end
 # Value i of an mtrk gradient array lies at (i-1/2)*dt from the start of the event,
 # dt = duration/length, as in the .seq files of the mtrk converter. KomaMRI
@@ -86,6 +83,9 @@ end
 
 # N ADC samples, dwell apart, each in the middle of its dwell time
 mtrk_adc(N,dwell,delay,Δf,ϕ) = N == 0 ? ADC(0,0.0,delay) : ADC(N,(N-1)*dwell,delay+dwell/2,Δf,ϕ)
+
+# mtrk equations use int() (C conversion, towards zero), which Julia does not have
+int(x) = trunc(Int,x)
 
 # value of an equation for the settings and the loop counters; counters which
 # have not been set by a loop are 0, as on the scanner
