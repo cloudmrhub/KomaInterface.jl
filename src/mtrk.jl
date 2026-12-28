@@ -284,7 +284,12 @@ function read_seq_mtrk(filename)
     actions = ("read","phase","slice","rf","adc")
     while i < lastindex(all_times)
         start = all_times[i]
-        filter!(>(start)∘_getindex("stop"),steps)
+        # drop the events which have ended. They are sorted by their start, so only
+        # those which have started need a look
+        started = searchsortedlast(steps,Dict{String,Any}("time"=>start);by=_getindex("time"))
+        for k in started:-1:1
+            steps[k]["stop"] ≤ start && deleteat!(steps,k)
+        end
         j = i+1
         counts = (0,0,0,0,0)
         # @debug "Before searching" i j counts
@@ -304,7 +309,7 @@ function read_seq_mtrk(filename)
         end
         i ≥ j && throw(AssertionError("error parsing block: unable to find window starting at $start μs that contains at most 1 Gy event, 1 Gy event, 1 Gz event, and 1 RF event"))
         stop = all_times[j]
-        group = deepcopy(block_steps(steps,start,stop))
+        group = block_steps(steps,start,stop)   # only read, no copy needed
         channels = Tuple(filter(==(l)∘_getindex("action"),group) for l in actions)
         A = (getamp.(channels[1:3])..., getamp(channels[4],ComplexF64), isempty(channels[5]) ? 0 : Int(only(channels[5])["samples"]))
         durs   = 1e-6 .* map(c->isempty(c) ? stop-start : Int(only(c)["duration"]),channels)
