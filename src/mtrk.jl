@@ -68,6 +68,41 @@ function block_steps(steps,start::Int,stop::Int)
     lower = _findfirst(≤(start)∘_getindex("time"),view(steps,Base.OneTo(upper)))
     return view(steps,lower:upper)
 end
+# Value i of an mtrk gradient array lies at (i-1/2)*dt from the start of the event,
+# dt = duration/length, as in the .seq files of the mtrk converter. KomaMRI
+# spreads N values over N-1 intervals; the delay adds the dt/2.
+mtrk_grad(A,duration) = length(A) < 2 ? Grad(A,duration) :
+    Grad(A,(length(A)-1)*duration/length(A))
+half_raster(c,a) = isempty(c) ? 0.0 : 1e-6*only(c)["duration"]/length(a)/2
+
+# RF samples lie in the middle of their intervals, so that the pulse is centred.
+# KomaMRI takes the phase ϕ of a pulse with a frequency offset Δf at its center.
+function mtrk_rf(A,duration,delay,Δf,ϕ)
+    length(A) < 2 && return RF(A,duration,Δf,delay;ϕ)
+    dt = duration/length(A)
+    T = (length(A)-1)*dt
+    return RF(A,T,Δf,delay+dt/2;ϕ,center=T/2)
+end
+
+# N ADC samples, dwell apart, each in the middle of its dwell time
+mtrk_adc(N,dwell,delay,Δf,ϕ) = N == 0 ? ADC(0,0.0,delay) : ADC(N,(N-1)*dwell,delay+dwell/2,Δf,ϕ)
+
+# value of an equation for the settings and the loop counters; counters which
+# have not been set by a loop are 0, as on the scanner
+function mtrk_equation(dict,name,counters)
+    eq = string(dict.equations[name]["equation"])
+    eq = replace(eq, r"set\((\w+)\)" => m -> "(" * string(dict.settings[match(r"\((\w+)\)",m)[1]]) * ")")
+    ids = Dict(counters)
+    eq = replace(eq, r"ctr\((\d+)\)" => m -> "(" * string(get(ids,parse(Int,match(r"\d+",m).match),0)) * ")")
+    return eval(Meta.parse(eq))
+end
+
+# an entry which is either a number or a reference to an equation
+mtrk_value(dict,x::Real,counters) = x
+mtrk_value(dict,x::Nothing,counters) = 0.0
+mtrk_value(dict,x::AbstractString,counters) = isempty(x) ? 0.0 : parse(Float64,x)
+mtrk_value(dict,x::AbstractDict,counters) = mtrk_equation(dict,x["equation"],counters)
+
 function read_seq_mtrk(filename)
     isfile(filename) || throw(ArgumentError("unable to find \"$filename\""))
     @info "Loading mtrk sequence $(basename(filename)) ..."
@@ -102,7 +137,7 @@ function read_seq_mtrk(filename)
     for block in values(dict.instructions)
         steps = block["steps"]
         any(step["action"] ∈ ("loop","run_block") for step in steps) && continue
-        filter!(∈(("rf","grad","adc","mark"))∘_getindex("action"),steps)
+        filter!(∈(("rf","grad","adc","mark","calc"))∘_getindex("action"),steps)
         isempty(steps) && continue
         any(==("mark")∘_getindex("action"),steps) && continue
         dur = maximum(steps) do step
@@ -114,6 +149,9 @@ function read_seq_mtrk(filename)
 
     steps = deepcopy(dict.instructions["main"]["steps"])
     idx = 1
+    # RF spoiling: phase [deg] and its increment, updated by the calc steps
+    spoil_phase = 0
+    spoil_increment = 0
     @debug "Unrolling and flattening instructions" length(steps)
     while idx ≤ length(steps)
         step = steps[idx]
@@ -142,9 +180,16 @@ function read_seq_mtrk(filename)
                 end
             end
             splice!(steps,idx,view(loop_steps,:))
+        elseif action == "calc"
+            if step["type"] == "float_rfspoil"
+                spoil_increment = mod(spoil_increment + step["increment"], 360)
+                spoil_phase = mod(spoil_phase + spoil_increment, 360)
+            end
+            deleteat!(steps,idx)
         elseif !haskey(step,"time") # prune steps without a time (such as init)
             deleteat!(steps,idx)
         else
+            step["spoil_phase"] = spoil_phase
             idx += 1
         end
     end
@@ -159,6 +204,9 @@ function read_seq_mtrk(filename)
             offset = new_time
         end
     end
+
+    # the sequence ends at the last mark, which can be later than the last event
+    end_time = offset
 
     # keep relevant events and sort by start time
     @debug "Filtering for relevant events and sorting" length(steps)
@@ -178,8 +226,17 @@ function read_seq_mtrk(filename)
             data = map(Float64,dict.arrays[obj["array"]]["data"])
             @views mag, phase = data[1:2:end], data[2:2:end]
             dt = 1e-6*step["duration"]/length(mag)
-            amplitude = deg2rad(obj["flipangle"]).*(mag./(sum(mag)*gamma*dt)).*cis.(phase)
+            shape = mag.*cis.(phase)
+            # normalize by the complex sum, so that negative lobes count as such
+            amplitude = deg2rad(obj["flipangle"]).*shape./(abs(sum(shape))*gamma*dt)
             step["amplitude"] = amplitude
+            counters = get(step,"counters",Pair{Int,Int}[])
+            step["frequency"] = mtrk_value(dict,get(obj,"freq_offset",0),counters)
+            # spoiling sets the phase of excitation and refocusing pulses; else
+            # the initial phase [deg] of the object applies
+            phase = get(obj,"purpose","") ∈ ("excitation","refocusing") ?
+                step["spoil_phase"] : mtrk_value(dict,get(obj,"initial_phase",0),counters)
+            step["phase"] = deg2rad(mod(phase,360))
         elseif action == "grad"
             if haskey(step,"amplitude")
                 amplitude = step["amplitude"]
@@ -201,7 +258,14 @@ function read_seq_mtrk(filename)
             Δt = step["duration"]÷length(array)
             iszero(Δt) && throw(ArgumentError("gradient array length exceeds step length (duration in μs)"))
         elseif action == "adc"
-            step["samples"] = obj["samples"]
+            # the readout is oversampled within the same duration
+            os = get(dict.settings,"readout_os",1)
+            step["samples"] = obj["samples"]*os
+            step["dwell"] = 1e-9*obj["dwelltime"]/os
+            counters = get(step,"counters",Pair{Int,Int}[])
+            step["frequency"] = mtrk_value(dict,get(step,"frequency",0),counters)
+            phase = mtrk_value(dict,get(step,"phase",0),counters) + step["spoil_phase"]
+            step["phase"] = deg2rad(mod(phase,360))
         end
     end
 
@@ -209,6 +273,7 @@ function read_seq_mtrk(filename)
     @debug "Binning into groups and generating sequence..." numsteps=length(steps)
     all_times = unique!(sort!(reshape(stack([step["time"];step["stop"]] for step in steps),:)))
     !isempty(all_times) && !iszero(first(all_times)) && pushfirst!(all_times,zero(eltype(all_times)))
+    end_time > last(all_times) && push!(all_times,end_time)
     @debug "Sorted, unique times" extrema(all_times)
     
     # Initialize empty sequence containers for each channel
@@ -222,7 +287,7 @@ function read_seq_mtrk(filename)
         filter!(>(start)∘_getindex("stop"),steps)
         j = i+1
         counts = (0,0,0,0,0)
-        @debug "Before searching" i j counts
+        # @debug "Before searching" i j counts
         while j < lastindex(all_times)
             stop = all_times[j]
             group = block_steps(steps,start,stop)
@@ -230,7 +295,7 @@ function read_seq_mtrk(filename)
             any(>(1),counts) && break
             j += 1
         end
-        @debug "After first search" i j counts
+       # @debug "After first search" i j counts
         while j > i && any(>(1),counts)
             j -= 1
             stop = all_times[j]
@@ -245,22 +310,24 @@ function read_seq_mtrk(filename)
         durs   = 1e-6 .* map(c->isempty(c) ? stop-start : Int(only(c)["duration"]),channels)
         delays = 1e-6 .* map(c->isempty(c) ? 0 : Int(only(c)["time"])-start,channels)
         dur    = 1e-6 * (stop-start)
-        if any(!iszero,A)
-            @debug "Generating new step..." amplitudes=A durations=durs start stop
-            for (k,c) in enumerate(channels)
-                @debug "$k" channel=c
-            end
-            new_step = (;
-                 read=Grad(A[1],durs[1]),
-                phase=Grad(A[2],durs[2]),
-                slice=Grad(A[3],durs[3]),
-                   rf=  RF(A[4],durs[4]),
-                  adc= ADC(A[5],durs[5]),
-                  dur
-            )
-            foreach((k,delay)->setfield!(getfield(new_step,k),:delay,delay),keys(A),delays)
-            push!(seq,new_step)
-        end
+       # @debug "Generating new step..." amplitudes=A durations=durs start stop
+       # for (k,c) in enumerate(channels)
+       #     @debug "$k" channel=c
+       # end
+        new_step = (;
+             read=mtrk_grad(A[1],durs[1]),
+            phase=mtrk_grad(A[2],durs[2]),
+            slice=mtrk_grad(A[3],durs[3]),
+               rf=isempty(channels[4]) ? mtrk_rf(A[4],durs[4],delays[4],0.0,0.0) :
+                  mtrk_rf(A[4],durs[4],delays[4],only(channels[4])["frequency"],only(channels[4])["phase"]),
+              adc=isempty(channels[5]) ? mtrk_adc(0,0.0,delays[5],0.0,0.0) :
+                  mtrk_adc(A[5],only(channels[5])["dwell"],delays[5],only(channels[5])["frequency"],only(channels[5])["phase"]),
+              dur
+        )
+        # RF and ADC have their delay set already
+        grad_delays = delays[1:3] .+ map(half_raster,channels[1:3],A[1:3])
+        foreach((k,delay)->setfield!(getfield(new_step,k),:delay,delay),(1,2,3),grad_delays)
+        push!(seq,new_step)
         i = max(j,i+1)
     end
     grad = stack((seq.read,seq.phase,seq.slice);dims=1)
