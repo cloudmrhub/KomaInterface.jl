@@ -314,6 +314,11 @@ function read_seq_mtrk(filename)
     end_time > last(all_times) && push!(all_times,end_time)
     @debug "Sorted, unique times" extrema(all_times)
     
+    # the time an RF pulse or ADC needs from the start of its block [us]
+    system = merge(MTRK_SYSTEM_DEFAULTS, Dict{String,Any}(get(raw_dict,"system",Dict())))
+    dead_times = Dict("rf" => Int(system["rf_dead_time_us"]),
+                      "adc" => Int(system["adc_dead_time_us"]))
+
     # Initialize empty sequence containers for each channel
     seq = StructVector{@NamedTuple{read::Grad,phase::Grad,slice::Grad,rf::RF,adc::ADC,dur::Float64}}(undef,0)
     sizehint!(seq,length(all_times)-1)
@@ -347,6 +352,21 @@ function read_seq_mtrk(filename)
         end
         i ≥ j && throw(AssertionError("error parsing block: unable to find window starting at $start μs that contains at most 1 Gy event, 1 Gy event, 1 Gz event, and 1 RF event"))
         stop = all_times[j]
+        # An RF pulse or ADC which starts at or soon after the cut would miss its
+        # dead time in the next block: cut earlier, but not before the events of
+        # this block have ended
+        cut = stop
+        for step in block_steps(steps,start,stop+maximum(values(dead_times)))
+            dead = get(dead_times,step["action"],0)
+            step["time"] ≥ stop && (cut = min(cut,step["time"]-dead))
+        end
+        if cut < stop
+            cut = maximum((s["stop"] for s in block_steps(steps,start,stop)); init=cut)
+            if start < cut < stop
+                insert!(all_times,j,cut)
+                stop = cut
+            end
+        end
         group = block_steps(steps,start,stop)   # only read, no copy needed
         channels = Tuple(filter(==(l)∘_getindex("action"),group) for l in actions)
         A = (getamp.(channels[1:3])..., getamp(channels[4],ComplexF64), isempty(channels[5]) ? 0 : Int(only(channels[5])["samples"]))
@@ -379,8 +399,8 @@ function read_seq_mtrk(filename)
     ## fill sequence header with metadata from the file
     merge!(sequence.DEF, mtrk_definitions(dict.infos,dict.settings,get(raw_dict,"system",Dict())))
     sequence.DEF["FileName"] = filename
-    sequence.DEF["AdcRasterTime"] = 3.0e-5
-    sequence.DEF["RadiofrequencyRasterTime"] = 2.0e-5
+    sequence.DEF["AdcRasterTime"] = 1.0e-7
+    sequence.DEF["RadiofrequencyRasterTime"] = 1.0e-6
     sequence.DEF["TotalDuration"] = sum(sequence.DUR)
     sequence.DEF["mtrk"] = mtrk
 
