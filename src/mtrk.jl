@@ -10,7 +10,9 @@ Returns the Sequence struct from a Pulseq file with `.seq` extension.
 - `filename`: (`::String`) absolute or relative path of the sequence file `.seq`
 
 # Returns
-- `seq`: (`::Sequence`) Sequence struct
+- `seq`: (`::Sequence`) Sequence struct. For an mtrk file, `seq.DEF` holds KomaMRI's
+  definitions of the hardware limits and the geometry, and `seq.DEF["mtrk"]` the
+  sections "infos", "settings", "instructions", "equations" and "objects"
 
 # Examples
 ```julia-repl
@@ -103,6 +105,40 @@ mtrk_value(dict,x::Nothing,counters) = 0.0
 mtrk_value(dict,x::AbstractString,counters) = isempty(x) ? 0.0 : parse(Float64,x)
 mtrk_value(dict,x::AbstractDict,counters) = mtrk_equation(dict,x["equation"],counters)
 
+# the mtrk sections which are kept in seq.DEF["mtrk"], as they are in the file
+const MTRK_SECTIONS = ("infos","settings","instructions","equations","objects")
+
+# hardware limits of a file without a "system" section or entry, as in mtrk
+const MTRK_SYSTEM_DEFAULTS = Dict{String,Any}("gmax_mTm"=>45, "slew_mTm_ms"=>200,
+    "rf_ringdown_time_us"=>20, "rf_dead_time_us"=>100, "adc_dead_time_us"=>10,
+    "grt_us"=>10, "b0_T"=>2.89)
+
+# KomaMRI's sequence definitions, in SI units, from the mtrk sections
+function mtrk_definitions(infos,settings,system)
+    sys = merge(MTRK_SYSTEM_DEFAULTS, Dict{String,Any}(system))
+    # "fov" [mm] is one number for a square FOV, else [read, phase(, slice)]
+    fov = infos["fov"]
+    fov_read, fov_phase = fov isa Real ? (fov,fov) : (fov[1],fov[2])
+    # z: the slice thickness in 2D, the encoded volume in 3D
+    fov_z = !get(infos,"is3D",false) ? infos["dz"] :
+            (!(fov isa Real) && length(fov) == 3) ? fov[3] : infos["slices"]*infos["dz"]
+    return Dict{String,Any}(
+        "B0"                  => sys["b0_T"],
+        "MaxGrad"             => 1e-3*sys["gmax_mTm"],          # T/m
+        "MaxSlew"             => 1.0*sys["slew_mTm_ms"],        # T/m/s
+        "RfRingdownTime"      => 1e-6*sys["rf_ringdown_time_us"],
+        "RfDeadTime"          => 1e-6*sys["rf_dead_time_us"],
+        "AdcDeadTime"         => 1e-6*sys["adc_dead_time_us"],
+        "GradientRasterTime"  => 1e-6*sys["grt_us"],
+        "BlockDurationRaster" => 1e-6*sys["grt_us"],
+        "FOV"                 => 1e-3 .* [fov_read, fov_phase, fov_z],
+        "Nx"                  => get(settings,"base_resolution",infos["pelines"]),
+        "Ny"                  => infos["pelines"],
+        "Nz"                  => infos["slices"],
+        "Name"                => infos["seqstring"],
+    )
+end
+
 function read_seq_mtrk(filename)
     isfile(filename) || throw(ArgumentError("unable to find \"$filename\""))
     @info "Loading mtrk sequence $(basename(filename)) ..."
@@ -110,6 +146,8 @@ function read_seq_mtrk(filename)
     ## read the SDL file
     raw_dict = JSON.parse(read(filename,String))
     dict = (;((Symbol(k),raw_dict[k]) for k in ("instructions","objects","arrays","equations","infos","settings"))...)
+    # copied before the time equations are replaced and marks are added below
+    mtrk = Dict{String,Any}(k => deepcopy(raw_dict[k]) for k in MTRK_SECTIONS)
     haskey(dict.instructions,"main") || throw(ArgumentError("\"main\" block was not defined in \"instructions\" block"))
 
     ## Interpreting time equations
@@ -339,19 +377,12 @@ function read_seq_mtrk(filename)
     sequence = Sequence(grad,reshape(seq.rf,1,:),seq.adc,seq.dur)
     
     ## fill sequence header with metadata from the file
-    fov = dict.infos["fov"] * 1e-3
-    sliceThickness = dict.objects["rf_excitation"]["thickness"] * 1e-3
-    sequence.DEF["FOV"] = [fov, fov, sliceThickness]
-    sequence.DEF["Name"] = dict.infos["seqstring"]
-    sequence.DEF["Nz"] = dict.infos["slices"]
-    sequence.DEF["Nx"] = dict.infos["pelines"]
-    sequence.DEF["Ny"] = dict.infos["pelines"]
+    merge!(sequence.DEF, mtrk_definitions(dict.infos,dict.settings,get(raw_dict,"system",Dict())))
     sequence.DEF["FileName"] = filename
-    sequence.DEF["GradientRasterTime"] = 1.0e-5
     sequence.DEF["AdcRasterTime"] = 3.0e-5
     sequence.DEF["RadiofrequencyRasterTime"] = 2.0e-5
-    sequence.DEF["BlockDurationRaster"] = 1.0e-5
     sequence.DEF["TotalDuration"] = sum(sequence.DUR)
+    sequence.DEF["mtrk"] = mtrk
 
     ## Print sequence info and return
     @info "$sequence"
