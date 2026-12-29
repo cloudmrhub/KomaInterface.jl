@@ -13,6 +13,11 @@ Returns the Sequence struct from a Pulseq file with `.seq` extension.
 - `seq`: (`::Sequence`) Sequence struct. For an mtrk file, `seq.DEF` holds KomaMRI's
   definitions of the hardware limits and the geometry, and `seq.DEF["mtrk"]` the
   sections "infos", "settings", "instructions", "equations" and "objects"
+  RF pulses get their use from the "purpose" of their objects. In 2D sequences with
+  several slices the readouts get SLC labels, counted from the lowest slice; those
+  of ADC objects named "..._ref" get the REF label (reference scan). The counters
+  of the mdh sections "line", "partition", "segment", "average", "repetition",
+  "set", "contrast" and "phase" become labels LIN, PAR, SEG, AVG, REP, SET, ECO, PHS
 
 # Examples
 ```julia-repl
@@ -76,11 +81,78 @@ half_raster(c,a) = isempty(c) ? 0.0 : 1e-6*only(c)["duration"]/length(a)/2
 
 # RF samples lie in the middle of their intervals, so that the pulse is centred.
 # KomaMRI takes the phase ϕ of a pulse with a frequency offset Δf at its center.
-function mtrk_rf(A,duration,delay,Δf,ϕ)
-    length(A) < 2 && return RF(A,duration,Δf,delay;ϕ)
+function mtrk_rf(A,duration,delay,Δf,ϕ,purpose="")
+    use = mtrk_rf_use(purpose)
+    length(A) < 2 && return RF(A,duration,Δf,delay;ϕ,use)
     dt = duration/length(A)
     T = (length(A)-1)*dt
-    return RF(A,T,Δf,delay+dt/2;ϕ,center=T/2)
+    return RF(A,T,Δf,delay+dt/2;ϕ,center=T/2,use)
+end
+
+# KomaMRI needs to know which pulses excite and refocus, e.g. for the k-space; it
+# guesses from the flip angle if the purpose is unknown (nothing)
+mtrk_rf_use(purpose) =
+    purpose == "excitation"  ? KomaMRI.Excitation()  :
+    purpose == "refocusing"  ? KomaMRI.Refocusing()  :
+    purpose == "preparation" ? KomaMRI.Preparation() :
+    purpose == "saturation"  ? KomaMRI.Saturation()  : nothing
+
+# position [m] along the slice axis selected by each excitation pulse, from its
+# frequency offset and the slice gradient at its center
+function set_slice_positions!(steps)
+    slice_grads = [s for s in steps if s["action"] == "slice"]
+    for rf in steps
+        (rf["action"] == "rf" && rf["purpose"] == "excitation") || continue
+        center = rf["time"] + rf["duration"]/2
+        for g in slice_grads
+            g["time"] ≤ center < g["stop"] || continue
+            waveform = g["amplitude"]   # T/m
+            i = 1 + floor(Int, (center - g["time"])*length(waveform)/g["duration"])
+            iszero(waveform[i]) || (rf["position"] = rf["frequency"]/(42.577e6*waveform[i]))
+        end
+    end
+end
+
+# Pulseq labels of the mdh entries of an ADC which are counters. "slice" is not
+# among them: a counter follows the acquisition order, not the slice position
+const MTRK_MDH_LABELS = ("line"=>"LIN", "partition"=>"PAR", "segment"=>"SEG",
+    "average"=>"AVG", "repetition"=>"REP", "set"=>"SET", "contrast"=>"ECO", "phase"=>"PHS")
+
+# label => value of the counters of the mdh section of an ADC step
+function mtrk_mdh_labels(step)
+    mdh = get(step,"mdh",Dict())
+    counters = get(step,"counters",Pair{Int,Int}[])
+    labels = Dict{String,Int}()
+    for (name,label) in MTRK_MDH_LABELS
+        entry = get(mdh,name,nothing)
+        (entry === nothing || get(entry,"type","") != "counter") && continue
+        i = findfirst(c->first(c)==entry["counter"],counters)
+        labels[label] = i === nothing ? 0 : last(counters[i])
+    end
+    return labels
+end
+
+# Labels of the ADC blocks: those of the mdh sections, SLC counted from the lowest
+# slice position, and REF for reference scans. positions maps block => slice
+# position [m], mdh maps block => mtrk_mdh_labels
+function set_adc_labels!(sequence,positions,references,mdh)
+    sorted = sort(unique(values(positions)))
+    # excitations of one slice with different gradients differ by rounding only
+    slice_starts = [p for (i,p) in enumerate(sorted) if i == 1 || p - sorted[i-1] > 5e-4]
+    nslices = length(slice_starts)
+    names = unique!(reduce(vcat,[collect(keys(l)) for l in values(mdh)]; init=String[]))
+    for i in eachindex(sequence.DUR)
+        sequence.ADC[i].N > 0 || continue
+        labels = KomaMRI.Extension[]
+        nslices > 1 && haskey(positions,i) && push!(labels,
+            KomaMRI.LabelSet(searchsortedlast(slice_starts,positions[i])-1,"SLC"))
+        isempty(references) || push!(labels, KomaMRI.LabelSet(i in references,"REF"))
+        # labels persist from block to block, so every ADC sets all of them
+        for name in names
+            push!(labels, KomaMRI.LabelSet(get(mdh[i],name,0),name))
+        end
+        sequence.EXT[i] = labels
+    end
 end
 
 # N ADC samples, dwell apart, each in the middle of its dwell time
@@ -134,7 +206,8 @@ function mtrk_definitions(infos,settings,system)
         "FOV"                 => 1e-3 .* [fov_read, fov_phase, fov_z],
         "Nx"                  => get(settings,"base_resolution",infos["pelines"]),
         "Ny"                  => infos["pelines"],
-        "Nz"                  => infos["slices"],
+        # 2D slices are images of their own, told apart by their SLC labels
+        "Nz"                  => get(infos,"is3D",false) ? infos["slices"] : 1,
         "Name"                => infos["seqstring"],
     )
 end
@@ -275,6 +348,7 @@ function read_seq_mtrk(filename)
             phase = get(obj,"purpose","") ∈ ("excitation","refocusing") ?
                 step["spoil_phase"] : mtrk_value(dict,get(obj,"initial_phase",0),counters)
             step["phase"] = deg2rad(mod(phase,360))
+            step["purpose"] = get(obj,"purpose","")
         elseif action == "grad"
             if haskey(step,"amplitude")
                 amplitude = step["amplitude"]
@@ -306,6 +380,14 @@ function read_seq_mtrk(filename)
             step["phase"] = deg2rad(mod(phase,360))
         end
     end
+
+    # 2D: the slice of a readout is that of the excitation before it
+    is3D = get(dict.infos,"is3D",false)
+    is3D || set_slice_positions!(steps)
+    position = nothing
+    positions = Dict{Int,Float64}() # ADC block => slice position
+    references = Set{Int}()         # ADC blocks of reference scans
+    mdh = Dict{Int,Dict{String,Int}}() # ADC block => labels of its mdh section
 
     # bin steps into overlapping and non-overlapping groups
     @debug "Binning into groups and generating sequence..." numsteps=length(steps)
@@ -382,7 +464,7 @@ function read_seq_mtrk(filename)
             phase=mtrk_grad(A[2],durs[2]),
             slice=mtrk_grad(A[3],durs[3]),
                rf=isempty(channels[4]) ? mtrk_rf(A[4],durs[4],delays[4],0.0,0.0) :
-                  mtrk_rf(A[4],durs[4],delays[4],only(channels[4])["frequency"],only(channels[4])["phase"]),
+                  mtrk_rf(A[4],durs[4],delays[4],only(channels[4])["frequency"],only(channels[4])["phase"],only(channels[4])["purpose"]),
               adc=isempty(channels[5]) ? mtrk_adc(0,0.0,delays[5],0.0,0.0) :
                   mtrk_adc(A[5],only(channels[5])["dwell"],delays[5],only(channels[5])["frequency"],only(channels[5])["phase"]),
               dur
@@ -391,10 +473,20 @@ function read_seq_mtrk(filename)
         grad_delays = delays[1:3] .+ map(half_raster,channels[1:3],A[1:3])
         foreach((k,delay)->setfield!(getfield(new_step,k),:delay,delay),(1,2,3),grad_delays)
         push!(seq,new_step)
+        if !isempty(channels[4])
+            position = get(only(channels[4]),"position",position)
+        end
+        if !isempty(channels[5])
+            mdh[length(seq)] = mtrk_mdh_labels(only(channels[5]))
+            position === nothing || (positions[length(seq)] = position)
+            # a reference scan has an ADC object named "..._ref"
+            endswith(only(channels[5])["object"],"_ref") && push!(references,length(seq))
+        end
         i = max(j,i+1)
     end
     grad = stack((seq.read,seq.phase,seq.slice);dims=1)
     sequence = Sequence(grad,reshape(seq.rf,1,:),seq.adc,seq.dur)
+    set_adc_labels!(sequence,positions,references,mdh)
     
     ## fill sequence header with metadata from the file
     merge!(sequence.DEF, mtrk_definitions(dict.infos,dict.settings,get(raw_dict,"system",Dict())))
