@@ -191,6 +191,9 @@ function mtrk_definitions(infos,settings,system)
     # "fov" [mm] is one number for a square FOV, else [read, phase(, slice)]
     fov = infos["fov"]
     fov_read, fov_phase = fov isa Real ? (fov,fov) : (fov[1],fov[2])
+    # With phase oversampling, the settings give the lines which cover "fov"
+    # (pe_lines_fov); all "pelines" lines together encode a larger FOV
+    fov_phase *= infos["pelines"] / get(settings,"pe_lines_fov",infos["pelines"])
     # z: the slice thickness in 2D, the encoded volume in 3D
     fov_z = !get(infos,"is3D",false) ? infos["dz"] :
             (!(fov isa Real) && length(fov) == 3) ? fov[3] : infos["slices"]*infos["dz"]
