@@ -208,7 +208,9 @@ function mtrk_definitions(infos,settings,system)
         "BlockDurationRaster" => 1e-6*sys["grt_us"],
         "FOV"                 => 1e-3 .* [fov_read, fov_phase, fov_z],
         "Nx"                  => get(settings,"base_resolution",infos["pelines"]),
-        "Ny"                  => infos["pelines"],
+        # parallel imaging acquires every accel-th line: the matrix is a multiple
+        # of accel, the lines beyond "pelines" stay zero
+        "Ny"                  => cld(infos["pelines"], get(settings,"accel",1)) * get(settings,"accel",1),
         # 2D slices are images of their own, told apart by their SLC labels
         "Nz"                  => get(infos,"is3D",false) ? infos["slices"] : 1,
         "Name"                => infos["seqstring"],
