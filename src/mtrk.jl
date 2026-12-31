@@ -187,6 +187,8 @@ const MTRK_SYSTEM_DEFAULTS = Dict{String,Any}("gmax_mTm"=>45, "slew_mTm_ms"=>200
 
 # KomaMRI's sequence definitions, in SI units, from the mtrk sections
 function mtrk_definitions(infos,settings,system)
+    # older files do not have all entries
+    infos = merge(Dict{String,Any}("pelines"=>1, "slices"=>1, "dz"=>0, "fov"=>0, "seqstring"=>""), Dict{String,Any}(infos))
     sys = merge(MTRK_SYSTEM_DEFAULTS, Dict{String,Any}(system))
     # "fov" [mm] is one number for a square FOV, else [read, phase(, slice)]
     fov = infos["fov"]

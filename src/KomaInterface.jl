@@ -10,10 +10,11 @@ using Logging
 using ArgParse
 
 include("./mtrk.jl")
+include("./pulseq.jl")
 include("./simulate.jl")
 
 function read_seq(filename::AbstractString)
-    endswith(filename,".seq")  && return KomaMRI.read_seq(filename)
+    endswith(filename,".seq")  && return read_seq_pulseq(filename)
     endswith(filename,".mtrk") && return read_seq_mtrk(filename)
     throw(ArgumentError("File at \"$filename\" does not end in \".mtrk\" or \".seq\""))
 end
