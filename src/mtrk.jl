@@ -158,18 +158,10 @@ end
 # N ADC samples, dwell apart, each in the middle of its dwell time
 mtrk_adc(N,dwell,delay,Δf,ϕ) = N == 0 ? ADC(0,0.0,delay) : ADC(N,(N-1)*dwell,delay+dwell/2,Δf,ϕ)
 
-# mtrk equations use int() (C conversion, towards zero), which Julia does not have
-int(x) = trunc(Int,x)
-
 # value of an equation for the settings and the loop counters; counters which
 # have not been set by a loop are 0, as on the scanner
-function mtrk_equation(dict,name,counters)
-    eq = string(dict.equations[name]["equation"])
-    eq = replace(eq, r"set\((\w+)\)" => m -> "(" * string(dict.settings[match(r"\((\w+)\)",m)[1]]) * ")")
-    ids = Dict(counters)
-    eq = replace(eq, r"ctr\((\d+)\)" => m -> "(" * string(get(ids,parse(Int,match(r"\d+",m).match),0)) * ")")
-    return eval(Meta.parse(eq))
-end
+mtrk_equation(dict,name,counters) =
+    mtrk_eval(string(dict.equations[name]["equation"]),dict.settings,counters)
 
 # an entry which is either a number or a reference to an equation
 mtrk_value(dict,x::Real,counters) = x
@@ -237,16 +229,7 @@ function read_seq_mtrk(filename)
             if haskey(step,"time") && !(step["time"] isa Integer)
                 haskey(step["time"],"equation") || throw(ArgumentError("step[\"time\"] must have an \"equation\" field: step = $step"))
                 equation_name = step["time"]["equation"]
-                # Replace set(<variable>) with its value from dict.settings
-                equation_str = string(dict.equations[equation_name]["equation"])
-                pattern = r"set\((\w+)\)"
-                replaced_eq = equation_str
-                for m in eachmatch(pattern, equation_str)
-                    varname = m.captures[1]
-                    value = string(dict.settings[varname])
-                    replaced_eq = replace(replaced_eq, m.match => value)
-                end
-                step["time"] = Int(eval(Meta.parse(replaced_eq)))
+                step["time"] = Int(mtrk_equation(dict,equation_name,()))
             end
         end
     end
@@ -363,9 +346,7 @@ function read_seq_mtrk(filename)
                     amplitude = -obj["amplitude"]
                 elseif haskey(amplitude,"type") && amplitude["type"] == "equation"
                     haskey(step,"counters") || throw(KeyError("counters"))
-                    eq = dict.equations[amplitude["equation"]]["equation"]
-                    eq = replace(eq, ("ctr($id)" => string(idx) for (id,idx) in step["counters"])...)
-                    amplitude = eval(Meta.parse(eq))
+                    amplitude = mtrk_equation(dict,amplitude["equation"],step["counters"])
                 end
             else
                 amplitude = obj["amplitude"]

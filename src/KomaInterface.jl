@@ -9,6 +9,7 @@ using HDF5
 using Logging
 using ArgParse
 
+include("./equations.jl")
 include("./mtrk.jl")
 include("./pulseq.jl")
 include("./simulate.jl")

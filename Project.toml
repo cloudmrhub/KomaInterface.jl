@@ -46,3 +46,9 @@ NPZ = "0.4"
 Plots = "1.41.8"
 PythonPlot = "1.0.8"
 StructArrays = "0.7"
+
+[extras]
+Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
+
+[targets]
+test = ["Test"]
